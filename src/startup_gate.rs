@@ -11,11 +11,6 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, Sleep};
 
-#[link(name = "ntdll")]
-extern "system" {
-    fn RtlIsThreadWithinLoaderCallout() -> u8;
-}
-
 static READY: AtomicBool = AtomicBool::new(false);
 static OWNER: AtomicU32 = AtomicU32::new(0);
 static TARGET: AtomicUsize = AtomicUsize::new(0);
@@ -278,7 +273,7 @@ unsafe fn wait_for_early_pass_ms(timeout_ms: u64) {
     }
     // Waiting here from a DLL initializer would prevent the worker from loading
     // Doorstop. Preserve the native call and report the lost ordering instead.
-    if RtlIsThreadWithinLoaderCallout() != 0 {
+    if crate::ffi::within_loader_callout() {
         MISSED.store(true, Ordering::Release);
         return;
     }

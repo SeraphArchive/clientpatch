@@ -19,11 +19,6 @@ use std::sync::{mpsc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 
-#[link(name = "ntdll")]
-extern "system" {
-    fn RtlIsThreadWithinLoaderCallout() -> u8;
-}
-
 struct Event {
     name: String,
     module: usize,
@@ -75,7 +70,7 @@ fn drain() {
     if events.is_empty() {
         return;
     }
-    if unsafe { RtlIsThreadWithinLoaderCallout() } != 0 {
+    if crate::ffi::within_loader_callout() {
         if let Some(sender) = DEFERRED.get() {
             for event in events {
                 let _ = sender.send(event);

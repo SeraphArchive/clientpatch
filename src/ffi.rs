@@ -27,3 +27,50 @@ pub(crate) fn ensure_module(name: &str) -> HMODULE {
         LoadLibraryA(c.as_ptr() as *const u8)
     }
 }
+
+/// `ntdll!RtlIsThreadWithinLoaderCallout`, resolved at run time. Wine's ntdll does
+/// not export it: a static import becomes a stub that aborts the process on the
+/// first call. Without the export, report whether this thread owns the loader lock
+/// (`PEB.LoaderLock`), which is held for every DllMain/TLS callout. Allocation-free:
+/// callers run under the loader lock.
+pub(crate) fn within_loader_callout() -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const UNRESOLVED: usize = 0;
+    const ABSENT: usize = 1;
+    static NATIVE: AtomicUsize = AtomicUsize::new(UNRESOLVED);
+    let mut native = NATIVE.load(Ordering::Acquire);
+    if native == UNRESOLVED {
+        native = unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr() as *const u8);
+            match GetProcAddress(ntdll, c"RtlIsThreadWithinLoaderCallout".as_ptr() as *const u8) {
+                Some(f) if !ntdll.is_null() => f as usize,
+                _ => ABSENT,
+            }
+        };
+        NATIVE.store(native, Ordering::Release);
+    }
+    if native != ABSENT {
+        let f: unsafe extern "system" fn() -> u8 = unsafe { core::mem::transmute(native) };
+        return unsafe { f() } != 0;
+    }
+    owns_loader_lock()
+}
+
+/// x64 PEB.LoaderLock is at 0x110; CRITICAL_SECTION.OwningThread (a thread id) at 0x10.
+fn owns_loader_lock() -> bool {
+    const PEB_LOADER_LOCK: usize = 0x110;
+    const CS_OWNING_THREAD: usize = 0x10;
+    unsafe {
+        let peb: *const u8;
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+        if peb.is_null() {
+            return false;
+        }
+        let lock = *(peb.add(PEB_LOADER_LOCK) as *const *const u8);
+        if lock.is_null() {
+            return false;
+        }
+        let owner = core::ptr::read_volatile(lock.add(CS_OWNING_THREAD) as *const usize);
+        owner == windows_sys::Win32::System::Threading::GetCurrentThreadId() as usize
+    }
+}
