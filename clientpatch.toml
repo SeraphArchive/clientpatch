@@ -47,3 +47,6 @@ auto_download = true
 auto_generate = true
 launch_method = "steam"
 max_restarts = 2
+
+[netlog]
+enable = false

@@ -61,11 +61,12 @@ loads no modules; diagnostics remain available.
 | `titlebar` | Reflect observed redirect state in the game window title | `src/modules/titlebar.rs` |
 | `interopdump` | Capture runtime IL2CPP inputs and manage the per-build dump cache | `src/modules/interopdump/` |
 | `bepinex` | Coordinate Doorstop loading, payload setup, and interop currency | `src/modules/bepinex/` |
+| `netlog` | Read-only log of Addressables request URLs and the game's own log events | `src/modules/netlog.rs` |
 
 Modules are registered at compile time and selected by `enable = true/false` in
 their own configuration sections. Missing switches default off; the shipped template
 explicitly enables Steam, Lilypad, profile isolation, and titlebar, and disables
-interopdump and BepInEx. `[lilypad.report]` controls Lilypad's version-reporting
+interopdump, BepInEx and netlog. `[lilypad.report]` controls Lilypad's version-reporting
 subcomponent with its own `enable`; reporting requires both parent and child switches.
 Legacy top-level `[report]` is migrated on read, and an explicit nested report takes
 priority. Legacy `loader.modules` and `enabled`
@@ -100,6 +101,21 @@ PKCS#1 representation by `keyconv.rs`.
 `src/status.rs` distinguishes Pending, Live, and Failed. Installing a hook does not
 prove a redirect occurred: Live requires an observed rewrite, and a platform failure
 remains visible even if a later API rewrite succeeds. The titlebar consumes this state.
+
+### Network observation
+
+`[netlog]` installs no detours and changes no request. A watcher thread waits until
+the `Logger` and `Addressables` classes are initialized, then joins two delegates the
+game already invokes: it combines an observer into
+`ResourceManager.WebRequestOverride` (re-attaching if the game replaces the property)
+and subscribes to `Logger.onHandleLogEvent`. Each Addressables request URL is logged
+as `NET`, and each game log event as `GLOG`; the game's own `Debug.LogError` reaches
+only that event, not Player.log. Observer delegates copy the game delegate's class
+and multicast invoker, so `Delegate.Combine` produces a valid multicast delegate.
+Requests that bypass Addressables are not observed. The watcher polls with plain
+memory reads and attaches to IL2CPP only while it joins a delegate: IL2CPP shutdown
+waits for every attached foreground thread, so a permanently attached watcher would
+keep the process alive after the game window closes.
 
 ### Profile isolation
 

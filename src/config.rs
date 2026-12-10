@@ -15,6 +15,7 @@ pub struct Config {
     pub steam: Option<Steam>,
     pub interopdump: Option<InteropDump>,
     pub bepinex: Option<Bepinex>,
+    pub netlog: Option<Netlog>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -226,6 +227,14 @@ fn default_interop_out_dir() -> String {
     "interop".to_string()
 }
 
+/// Read-only network observation: log Addressables request URLs and the game's
+/// own log events. Off unless enabled.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Netlog {
+    #[serde(default)]
+    pub enable: bool,
+}
+
 /// Module #4 — BepInEx orchestration. clientpatch becomes the mod platform
 /// bootstrapper: doorstop ships renamed (no autoload), and clientpatch loads it
 /// only when enabled + the interop assemblies are current, generating them
@@ -328,6 +337,7 @@ impl Config {
             "titlebar" => self.titlebar.as_ref().is_some_and(|m| m.enable),
             "interopdump" => self.interopdump.as_ref().is_some_and(|m| m.enable),
             "bepinex" => self.bepinex.as_ref().is_some_and(|m| m.enable),
+            "netlog" => self.netlog.as_ref().is_some_and(|m| m.enable),
             _ => false,
         }
     }
@@ -498,6 +508,7 @@ fn normalize_enable(value: &mut toml::Value) -> anyhow::Result<()> {
         "titlebar",
         "interopdump",
         "bepinex",
+        "netlog",
     ] {
         if !root.contains_key(name)
             && name != "lilypad"
@@ -913,6 +924,7 @@ enabled = true
             "titlebar",
             "interopdump",
             "bepinex",
+            "netlog",
             "lilypad.report",
         ] {
             assert!(Config::parse(&format!("[{name}]\nenable='true'\n")).is_err());
@@ -927,6 +939,7 @@ enabled = true
         }
         assert!(!cfg.interopdump.unwrap().enable);
         assert!(!cfg.bepinex.unwrap().enable);
+        assert!(!cfg.netlog.unwrap().enable);
         assert!(cfg.lilypad.as_ref().unwrap().report.enable);
     }
 

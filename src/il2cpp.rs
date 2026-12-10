@@ -15,6 +15,8 @@ use windows_sys::Win32::System::Threading::Sleep;
 
 type DomainGet = unsafe extern "C" fn() -> *mut c_void;
 type ThreadAttach = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type ThreadCurrent = unsafe extern "C" fn() -> *mut c_void;
+type ThreadDetach = unsafe extern "C" fn(*mut c_void);
 type DomainGetAssemblies = unsafe extern "C" fn(*mut c_void, *mut usize) -> *mut *mut c_void;
 type AssemblyGetImage = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type ImageGetName = unsafe extern "C" fn(*mut c_void) -> *const i8;
@@ -39,6 +41,8 @@ type ClassFromType = unsafe extern "C" fn(*const c_void) -> *mut c_void;
 pub struct Il2Cpp {
     domain_get: DomainGet,
     thread_attach: ThreadAttach,
+    thread_current: ThreadCurrent,
+    thread_detach: ThreadDetach,
     domain_get_assemblies: DomainGetAssemblies,
     assembly_get_image: AssemblyGetImage,
     image_get_name: ImageGetName,
@@ -94,6 +98,8 @@ impl Il2Cpp {
             Some(Il2Cpp {
                 domain_get: sym(ga, "il2cpp_domain_get")?,
                 thread_attach: sym(ga, "il2cpp_thread_attach")?,
+                thread_current: sym(ga, "il2cpp_thread_current")?,
+                thread_detach: sym(ga, "il2cpp_thread_detach")?,
                 domain_get_assemblies: sym(ga, "il2cpp_domain_get_assemblies")?,
                 assembly_get_image: sym(ga, "il2cpp_assembly_get_image")?,
                 image_get_name: sym(ga, "il2cpp_image_get_name")?,
@@ -122,6 +128,19 @@ impl Il2Cpp {
             let d = (self.domain_get)();
             if !d.is_null() {
                 (self.thread_attach)(d);
+            }
+        }
+    }
+
+    /// Undo `thread_attach` for the calling thread. libil2cpp's shutdown joins
+    /// every attached thread that is not marked background, so a long-lived
+    /// native thread must not stay attached between bursts of managed calls or
+    /// the process never exits after the game window closes.
+    pub fn thread_detach(&self) {
+        unsafe {
+            let thread = (self.thread_current)();
+            if !thread.is_null() {
+                (self.thread_detach)(thread);
             }
         }
     }
@@ -267,6 +286,25 @@ impl Il2Cpp {
             return 0;
         }
         unsafe { (self.field_get_offset)(field) }
+    }
+
+    /// Read a reference-type static field straight from the class's static
+    /// storage, without attaching the calling thread (unlike `static_get_ptr`).
+    /// The class must have finished its cctor, so its static storage exists.
+    /// Il2CppClass `static_fields` is at 0xB8 in this build (every `TypeInfo + 184`
+    /// static access in GameAssembly reads it).
+    pub fn static_peek_ptr(&self, class: *mut c_void, field: *mut c_void) -> *mut c_void {
+        const CLASS_STATIC_FIELDS: usize = 0xB8;
+        const THREAD_STATIC_FIELD_OFFSET: u32 = u32::MAX;
+        if class.is_null() || field.is_null() {
+            return core::ptr::null_mut();
+        }
+        let offset = self.field_offset(field);
+        if offset == THREAD_STATIC_FIELD_OFFSET {
+            return core::ptr::null_mut();
+        }
+        let statics = self.read_ptr_field(class, CLASS_STATIC_FIELDS as u32);
+        self.read_ptr_field(statics, offset)
     }
 
     /// Read an instance pointer field (`obj + offset`). Null obj -> null.

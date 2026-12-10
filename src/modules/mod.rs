@@ -4,5 +4,6 @@ pub mod diagnostics;
 pub mod interopdump;
 pub mod lilypad;
 pub mod isolation;
+pub mod netlog;
 pub mod steam;
 pub mod titlebar;

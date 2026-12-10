@@ -76,6 +76,7 @@ pub fn registry() -> Vec<Box<dyn Module>> {
         Box::new(crate::modules::isolation::Isolation),
         Box::new(crate::modules::titlebar::Titlebar),
         Box::new(crate::modules::interopdump::InteropDump),
+        Box::new(crate::modules::netlog::Netlog),
         // Last in the main pass: bepinex may block on dump+generate and restart
         // the game. (Its EARLY pass runs first — see bootstrap.)
         Box::new(crate::modules::bepinex::BepInEx),
