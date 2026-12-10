@@ -14,6 +14,9 @@ public class InteropServiceTests {
         public int CallCount;
         /// <summary>Simulates upstream's Console.ReadKey crash: artifact produced, exit code 1.</summary>
         public bool DumperCrashesAfterWork;
+        /// <summary>Emits a wider interop set (mixed-case names, uppercase extension, a .db) so
+        /// tests can exercise the assembly-list digest without drifting other fixtures.</summary>
+        public bool ExtendedInterop;
         public FakeRunner(params int[] codes) { _codes = codes; }
         public Task<int> RunAsync(string exe, string args, string wd, Action<string> onOutput, CancellationToken ct) {
             CallCount++;
@@ -42,6 +45,14 @@ public class InteropServiceTests {
                 Directory.CreateDirectory(parts[5]);
                 WriteInterop(parts[5], "Assembly-CSharp.dll");
                 WriteInterop(parts[5], "UnityEngine.CoreModule.dll");
+                if (ExtendedInterop) {
+                    // 'Z' sorts before 'a' ordinally but after it ignoring case, so an ordinal sort
+                    // would disagree with the expected digest. Uppercase extension is still a DLL.
+                    WriteInterop(parts[5], "Zebra.DLL");
+                    WriteInterop(parts[5], "alpha.dll");
+                    // Staged but outside the contract: the assembly list is top-level .dll only.
+                    File.WriteAllText(Path.Combine(parts[5], "symbols.db"), "symbol-database");
+                }
             }
             onOutput($"ran {Path.GetFileName(exe)}");
             return Task.FromResult(code);
@@ -83,6 +94,22 @@ public class InteropServiceTests {
     }
 
     static readonly byte[] OnDiskGaBytes = Encoding.ASCII.GetBytes("protected-game-assembly-bytes");
+
+    /// <summary>
+    /// The expected digest, authored independently of the service: one
+    /// <c>name\n&lt;lowercase sha256 of bytes&gt;\n</c> per DLL sorted case-insensitively, then the
+    /// lowercase SHA-256 of the UTF-8 transcript with no BOM. Comments mark each choice the service
+    /// must not get wrong.
+    /// </summary>
+    static string ExpectedAssemblyListDigest(IEnumerable<string> dllPaths) {
+        var ordered = dllPaths.OrderBy(p => Path.GetFileName(p)!, StringComparer.OrdinalIgnoreCase); // NOT Ordinal
+        var transcript = new StringBuilder();
+        foreach (var path in ordered) {
+            transcript.Append(Path.GetFileName(path)).Append('\n'); // basename casing verbatim
+            transcript.Append(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant()).Append('\n'); // trailing LF
+        }
+        return Convert.ToHexString(SHA256.HashData(new UTF8Encoding(false).GetBytes(transcript.ToString()))).ToLowerInvariant();
+    }
 
     /// <summary>A game dir with every input the offline chain needs.</summary>
     static string SeedGameDir() {
@@ -158,7 +185,15 @@ public class InteropServiceTests {
 
     [Fact] public async Task Offline_generate_writes_proxy_shaped_outputs() {
         var gameDir = SeedGameDir();
-        var svc = NewService(new FakeRunner(0, 0, 0));
+        // A DLL live in the target dir but absent from the staged set must be treated as stale and
+        // removed — the proof covers what is installed, not files that merely happen to be there.
+        var interopDir = Path.Combine(gameDir, "BepInEx", "interop");
+        Directory.CreateDirectory(interopDir);
+        File.WriteAllText(Path.Combine(interopDir, "Stale.From.Previous.Build.dll"), "old");
+        // Live 'zebra.dll' differs in case from the staged 'Zebra.DLL'. Promotion must land the
+        // staged casing (rename with overwrite), and the digest must name that same casing.
+        File.WriteAllText(Path.Combine(interopDir, "zebra.dll"), "old-case");
+        var svc = NewService(new FakeRunner(0, 0, 0) { ExtendedInterop = true });
 
         var res = await svc.GenerateOfflineAsync(gameDir, null, new Progress<StepResult>(), default);
 
@@ -186,6 +221,35 @@ public class InteropServiceTests {
         Assert.True(File.Exists(Path.Combine(dumpRoot, buildId, "DONE")));
         Assert.True(File.Exists(Path.Combine(dumpRoot, buildId, "GameAssembly.dll")));
         Assert.True(File.Exists(Path.Combine(dumpRoot, buildId, "global-metadata.dat")));
+
+        // --- the marker's assembly-list proof, evaluated against the INSTALLED directory ---
+        // Enumerate the real interop dir: top-level *.dll only.
+        Assert.False(File.Exists(Path.Combine(interopDir, "Stale.From.Previous.Build.dll")));
+        var installedDlls = Directory.GetFiles(interopDir, "*.dll", SearchOption.TopDirectoryOnly);
+        var installedNames = installedDlls.Select(p => Path.GetFileName(p)).ToList();
+        Assert.Equal(4, installedDlls.Length);
+        // The staged uppercase-extension file landed under its staged casing, replacing the
+        // differently-cased live file rather than coexisting with it.
+        Assert.Contains("Zebra.DLL", installedNames); // default string equality is ordinal
+        Assert.DoesNotContain("zebra.dll", installedNames);
+        Assert.Equal(new[] { "alpha.dll", "Assembly-CSharp.dll", "UnityEngine.CoreModule.dll", "Zebra.DLL" },
+            installedNames.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToArray());
+        // Ordinal and case-insensitive order differ on this set, so a digest sorted ordinally
+        // cannot match the expected value.
+        Assert.NotEqual(
+            string.Join(",", installedNames.OrderBy(n => n, StringComparer.Ordinal)),
+            string.Join(",", installedNames.OrderBy(n => n, StringComparer.OrdinalIgnoreCase)));
+
+        using var markerDoc = JsonDocument.Parse(marker);
+        var recorded = markerDoc.RootElement.GetProperty("assemblyListSha256").GetString();
+        Assert.NotNull(recorded);
+        Assert.Equal(ExpectedAssemblyListDigest(installedDlls), recorded);
+        Assert.Equal(64, recorded!.Length);
+        Assert.Equal(recorded, recorded.ToLowerInvariant()); // the digest is lowercase hex
+        // The .db is installed but excluded from the DLL proof: a digest that folded it in differs.
+        Assert.True(File.Exists(Path.Combine(interopDir, "symbols.db")));
+        Assert.NotEqual(recorded,
+            ExpectedAssemblyListDigest(installedDlls.Append(Path.Combine(interopDir, "symbols.db"))));
 
         // And the whole point: clientpatch's decide() inputs now line up.
         Assert.True(svc.CheckCurrency(gameDir).Current);

@@ -104,6 +104,179 @@ pub fn parse_marker(json: &str) -> Option<String> {
 /// Marker filename inside `<root>\interop\`.
 pub const MARKER_NAME: &str = "clientpatch-interop.json";
 
+/// Flat `.dll`/`.db` assets of one interop directory. The extension match is
+/// case-insensitive so `.DLL` counts as an assembly, matching BepInEx and the
+/// manager's own `Directory.GetFiles`-based enumeration.
+fn is_interop_asset(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("dll") || extension.eq_ignore_ascii_case("db")
+    })
+}
+
+fn interop_asset_name(path: &Path) -> anyhow::Result<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("bepinex: interop asset name is not UTF-8: {}", path.display()))
+}
+
+/// A flat interop asset that is safe to stage. A symlink or reparse point is
+/// refused instead of followed, so the digest hashes the bytes the transaction
+/// actually copies rather than whatever a link points at.
+fn interop_asset_entry(
+    entry: &std::fs::DirEntry,
+) -> anyhow::Result<Option<(String, std::path::PathBuf)>> {
+    let path = entry.path();
+    if !is_interop_asset(&path) {
+        return Ok(None);
+    }
+    let metadata = std::fs::symlink_metadata(&path)?;
+    anyhow::ensure!(
+        metadata.file_type().is_file(),
+        "bepinex: interop asset is not a regular file: {}",
+        path.display()
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        anyhow::ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "bepinex: interop asset is a reparse point: {}",
+            path.display()
+        );
+    }
+    Ok(Some((interop_asset_name(&path)?, path)))
+}
+
+/// ASCII uppercase fold: the key Windows uses for these names, and the reason
+/// non-ASCII basenames are refused where digest order has to match .NET.
+fn fold(name: &str) -> String {
+    name.to_ascii_uppercase()
+}
+
+/// Build the transaction file set and the promoted assembly list from the same
+/// inputs, so the digest can never describe a set other than the one staged.
+/// Existing destination casing wins (overwriting `MID.DLL` keeps the name
+/// `MID.DLL`), generated names that collide case-insensitively are refused
+/// rather than staged twice, and existing assets with no staged counterpart
+/// become removals. The stale pass is case-insensitive: `mid.dll` replaces
+/// `MID.DLL` instead of leaving both declared.
+fn promotion_plan(
+    dst: &Path,
+    existing: &[(String, std::path::PathBuf)],
+    staged: &[(String, std::path::PathBuf)],
+) -> anyhow::Result<(
+    Vec<(std::path::PathBuf, Option<std::path::PathBuf>)>,
+    Vec<(String, std::path::PathBuf)>,
+)> {
+    // A case-insensitive collision on either side is refused. For `existing`
+    // this keeps a case-sensitive directory holding both `mid.dll` and
+    // `MID.DLL` from silently promoting one and leaving the other unbound.
+    let mut existing_by_name: std::collections::HashMap<String, &std::path::PathBuf> =
+        std::collections::HashMap::new();
+    for (name, path) in existing {
+        anyhow::ensure!(
+            name.is_ascii(),
+            "bepinex: non-ASCII installed interop basename '{name}'; ASCII folding cannot prove a distinct destination"
+        );
+        anyhow::ensure!(
+            existing_by_name.insert(fold(name), path).is_none(),
+            "bepinex: ambiguous installed interop assets: {name}"
+        );
+    }
+    let mut staged_by_name: std::collections::HashMap<String, &std::path::PathBuf> =
+        std::collections::HashMap::new();
+    for (name, source) in staged {
+        anyhow::ensure!(
+            name.is_ascii(),
+            "bepinex: non-ASCII generated interop basename '{name}'; ASCII folding cannot prove a distinct destination"
+        );
+        anyhow::ensure!(
+            staged_by_name.insert(fold(name), source).is_none(),
+            "bepinex: ambiguous generated interop assets: {name}"
+        );
+    }
+    let mut files = Vec::new();
+    let mut promoted = Vec::new();
+    for (name, source) in staged {
+        let destination = existing_by_name
+            .get(&fold(name))
+            .and_then(|path| path.file_name().and_then(|old| old.to_str()))
+            .unwrap_or(name.as_str())
+            .to_string();
+        files.push((dst.join(&destination), Some(source.clone())));
+        promoted.push((destination, source.clone()));
+    }
+    for (name, path) in existing {
+        if !staged_by_name.contains_key(&fold(name)) {
+            files.push((path.clone(), None));
+        }
+    }
+    Ok((files, promoted))
+}
+
+/// `assemblyListSha256` exactly as BepInEx's reference producers compute it:
+/// for each promoted top-level `.dll` (extension matched case-insensitively)
+/// in destination-basename order under OrdinalIgnoreCase, append
+/// `basename\n<lowercase sha256 of the staged bytes>\n` (LF), then return the
+/// lowercase SHA-256 of the UTF-8 transcript. `.db` files stage but never enter
+/// the hash. Bytes come from each staged copy, never from the installed tree.
+///
+/// Non-ASCII basenames are refused: .NET's `OrdinalIgnoreCase` is per-character
+/// simple casing, not Rust's Unicode fold, so the order and the recorded name
+/// could diverge from the reference. Failing the transaction before it starts
+/// is better than emitting a plausible but inaccurate currency hash.
+fn assembly_list_sha256(staged: &[(String, std::path::PathBuf)]) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut entries: Vec<(&str, &std::path::PathBuf)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (name, source) in staged {
+        let is_dll = name
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("dll"));
+        if !is_dll {
+            continue;
+        }
+        anyhow::ensure!(
+            name.is_ascii(),
+            "bepinex: non-ASCII assembly basename '{name}'; the exact case-insensitive digest order cannot be proven"
+        );
+        anyhow::ensure!(
+            seen.insert(fold(name)),
+            "bepinex: ambiguous assembly destinations: {name}"
+        );
+        entries.push((name.as_str(), source));
+    }
+    // ASCII-only from here, so this is the same order .NET's OrdinalIgnoreCase
+    // gives for these names.
+    entries.sort_by_key(|(name, _)| fold(name));
+    let mut transcript = Vec::new();
+    for (name, source) in entries {
+        let mut file = std::fs::File::open(source)?;
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut file, &mut hasher)?;
+        transcript.extend_from_slice(name.as_bytes());
+        transcript.push(b'\n');
+        for byte in hasher.finalize() {
+            transcript.extend_from_slice(format!("{byte:02x}").as_bytes());
+        }
+        transcript.push(b'\n');
+    }
+    let outer = Sha256::digest(&transcript);
+    Ok(outer.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Serialized marker body. `generate_and_stage` stages these exact bytes as the
+/// transaction gate, so the committed marker and the digest describe the same
+/// promoted set.
+fn marker_body(build_id: &str, staged: &[(String, std::path::PathBuf)]) -> anyhow::Result<Vec<u8>> {
+    let assembly_list_sha256 = assembly_list_sha256(staged)?;
+    Ok(serde_json::to_vec_pretty(&serde_json::json!({
+        "build_id": build_id,
+        "assemblyListSha256": assembly_list_sha256,
+    }))?)
+}
+
 /// Preserve unrelated BepInEx settings while disabling its protected-input generator.
 fn disable_builtin_generation(text: &str) -> String {
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -194,8 +367,9 @@ pub fn handoff_args(
 #[cfg(windows)]
 mod worker {
     use super::{
-        decide, handoff_args, parse_latest, parse_marker, InteropStatus, LatestInfo, SetupJob,
-        MARKER_NAME,
+        decide, handoff_args, interop_asset_entry, interop_asset_name, is_interop_asset,
+        marker_body, parse_latest, parse_marker, promotion_plan, InteropStatus, LatestInfo,
+        SetupJob, MARKER_NAME,
     };
     use crate::config::{Bepinex, Config};
     use crate::logging;
@@ -617,35 +791,22 @@ mod worker {
                 anyhow::bail!("generator did not produce {name}");
             }
         }
-        let mut files = Vec::new();
-        let mut names = std::collections::HashSet::new();
+        let mut staged = Vec::new();
         for entry in std::fs::read_dir(&gen_dir)? {
-            let entry = entry?;
-            if entry
-                .path()
-                .extension()
-                .is_some_and(|e| e == "dll" || e == "db")
-            {
-                names.insert(entry.file_name());
-                files.push((dst.join(entry.file_name()), Some(entry.path())));
+            if let Some(asset) = interop_asset_entry(&entry?)? {
+                staged.push(asset);
             }
         }
+        let mut existing = Vec::new();
         for entry in std::fs::read_dir(&dst)? {
-            let entry = entry?;
-            if entry
-                .path()
-                .extension()
-                .is_some_and(|e| e == "dll" || e == "db")
-                && !names.contains(&entry.file_name())
-            {
-                files.push((entry.path(), None));
+            let path = entry?.path();
+            if is_interop_asset(&path) {
+                existing.push((interop_asset_name(&path)?, path));
             }
         }
+        let (mut files, promoted) = promotion_plan(&dst, &existing, &staged)?;
         let marker = gen_dir.join(MARKER_NAME);
-        std::fs::write(
-            &marker,
-            serde_json::to_vec_pretty(&serde_json::json!({ "build_id": latest.build_id }))?,
-        )?;
+        std::fs::write(&marker, marker_body(&latest.build_id, &promoted)?)?;
         let gate = dst.join(MARKER_NAME);
         files.push((gate.clone(), Some(marker)));
         crate::staging::commit(dll_dir, &files, Some(&gate))?;
@@ -653,7 +814,7 @@ mod worker {
             "INFO",
             &format!(
                 "bepinex: staged {} files into {}",
-                names.len(),
+                promoted.len(),
                 dst.display()
             ),
         );
@@ -1002,6 +1163,139 @@ mod tests {
     use super::*;
 
     const HASH: &str = "aaaa";
+
+    fn interop_fixture(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("cpm-bepinex-digest-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn staged(root: &Path, name: &str, bytes: &[u8]) -> (String, std::path::PathBuf) {
+        let path = root.join(format!("src-{name}"));
+        std::fs::write(&path, bytes).unwrap();
+        (name.to_string(), path)
+    }
+
+    fn digest_of(body: &[u8]) -> String {
+        serde_json::from_slice::<serde_json::Value>(body).unwrap()["assemblyListSha256"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn marker_body_matches_reference_digest_and_excludes_db() {
+        // Literals derived independently (python hashlib) and cross-checked
+        // against the frozen PowerShell deploy fixture values for the same
+        // transcript rule. Each wrong literal names the defect it would signal.
+        let root = interop_fixture("reference");
+        let set = vec![
+            staged(&root, "alpha.dll", b"alpha-bytes"),
+            staged(&root, "B_second.DLL", b"beta-bytes"),
+            staged(&root, "c_third.dll", b"gamma-bytes"),
+            staged(&root, "d_ignored.db", b"db-bytes"),
+        ];
+        let body = marker_body("0123456789abcdef", &set).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["build_id"], "0123456789abcdef");
+        let digest = digest_of(&body);
+        assert_eq!(digest, "96d22a331e50b0a3e0de98868589f3e39ee108b319c436308e41d3e6ee16121b");
+        // The `.db` stages but must not be hashed: changing its bytes leaves the digest.
+        let changed = vec![
+            staged(&root, "alpha.dll", b"alpha-bytes"),
+            staged(&root, "B_second.DLL", b"beta-bytes"),
+            staged(&root, "c_third.dll", b"gamma-bytes"),
+            staged(&root, "d_ignored.db", b"different-db-bytes"),
+        ];
+        assert_eq!(digest_of(&marker_body("0123456789abcdef", &changed).unwrap()), digest);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn promotion_plan_keeps_destination_casing_and_removes_stale_case_insensitively() {
+        let root = interop_fixture("promotion");
+        let dst = root.join("BepInEx/interop");
+        std::fs::create_dir_all(&dst).unwrap();
+        let mid_old = dst.join("MID.DLL");
+        std::fs::write(&mid_old, "mid old").unwrap();
+        let stale = dst.join("stale.dll");
+        std::fs::write(&stale, "stale").unwrap();
+        let db_old = dst.join("xref.db");
+        std::fs::write(&db_old, "db").unwrap();
+        let existing = vec![
+            ("MID.DLL".to_string(), mid_old.clone()),
+            ("stale.dll".to_string(), stale.clone()),
+            ("xref.db".to_string(), db_old.clone()),
+        ];
+        let set = vec![
+            staged(&root, "alpha.dll", b"alpha-new"),
+            staged(&root, "mid.dll", b"mid-new"),
+        ];
+        let (files, promoted) = promotion_plan(&dst, &existing, &set).unwrap();
+        // Destination casing, not source casing, feeds the digest.
+        assert_eq!(promoted.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["alpha.dll", "MID.DLL"]);
+        let digest = digest_of(&marker_body("0123456789abcdef", &promoted).unwrap());
+        assert_eq!(digest, "d8f63059bbfc478acb167ea91a97623750bc49825fc99e913e0451f0de637d10");
+        // Run the real transaction: gate last, stale removed, marker published.
+        let marker_source = root.join("marker");
+        std::fs::write(&marker_source, marker_body("0123456789abcdef", &promoted).unwrap()).unwrap();
+        let gate = dst.join(MARKER_NAME);
+        let mut plan = files;
+        plan.push((gate.clone(), Some(marker_source)));
+        crate::staging::commit(&root, &plan, Some(&gate)).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("alpha.dll")).unwrap(), "alpha-new");
+        // The published name is the destination casing; the bytes are the staged ones.
+        assert_eq!(std::fs::read_to_string(dst.join("MID.DLL")).unwrap(), "mid-new");
+        // Compare exact entry names: a path lookup would match `MID.DLL` case-
+        // insensitively and prove nothing about the recorded casing.
+        let names: Vec<String> = std::fs::read_dir(&dst).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|name| name == "mid.dll"), "{names:?}");
+        assert!(!stale.exists());
+        assert!(!db_old.exists());
+        let published: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(gate).unwrap()).unwrap();
+        assert_eq!(published["assemblyListSha256"], digest);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_and_non_ascii_assembly_names_are_refused() {
+        let root = interop_fixture("refuse");
+        let dst = root.join("interop");
+        std::fs::create_dir_all(&dst).unwrap();
+        let duplicate = vec![
+            staged(&root, "assembly.dll", b"a"),
+            staged(&root, "Assembly.DLL", b"b"),
+        ];
+        assert!(promotion_plan(&dst, &[], &duplicate).is_err());
+        assert!(assembly_list_sha256(&duplicate).is_err());
+        // A case-sensitive directory may hold both casing variants; picking the
+        // first would leave the other installed but unbound.
+        let installed = vec![
+            ("mid.dll".to_string(), root.join("mid.dll")),
+            ("MID.DLL".to_string(), root.join("MID.DLL")),
+        ];
+        assert!(promotion_plan(&dst, &installed, &[]).is_err());
+        // Non-ASCII `existing` beside ASCII `staged` is refused before the fold:
+        // Windows may treat a Unicode alias as equal to the ASCII destination,
+        // so a folded map insert alone would not prove them distinct.
+        let unicode_installed = vec![
+            ("caf\u{e9}.dll".to_string(), root.join("caf\u{e9}.dll")),
+        ];
+        let ascii_staged = vec![staged(&root, "cafe.dll", b"a")];
+        let error = promotion_plan(&dst, &unicode_installed, &ascii_staged).unwrap_err().to_string();
+        assert!(error.contains("non-ASCII installed"), "{error}");
+        // A `.db` alias is covered by the same both-sides guard.
+        let unicode_db = vec![("caf\u{e9}.db".to_string(), root.join("caf\u{e9}.db"))];
+        assert!(promotion_plan(&dst, &unicode_db, &[]).is_err());
+        let non_ascii = vec![staged(&root, "caf\u{e9}.dll", b"a")];
+        let error = assembly_list_sha256(&non_ascii).unwrap_err().to_string();
+        assert!(error.contains("non-ASCII"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn config_updates_are_atomic_and_reject_linked_destinations() {

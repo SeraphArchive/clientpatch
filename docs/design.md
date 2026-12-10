@@ -192,7 +192,11 @@ Currency checks compare the installed GameAssembly fingerprint, the latest dump'
 build identity, and the generated interop marker. A metadata build ID derives from
 decrypted metadata, not its protected on-disk representation. Generation stages a
 complete assembly set and promotes it with the completion marker last; failure must
-not publish a partially generated set as current. Cache cleanup retains current or
+not publish a partially generated set as current. The marker also records
+`assemblyListSha256`, a digest of the promoted top-level DLLs (case-insensitive name
+order, staged bytes); currency still uses the build identity only. Promotion matches
+asset names and extensions case-insensitively, so a differently cased stale asset is
+replaced or removed rather than left beside the new set. Cache cleanup retains current or
 pending inputs and avoids following directory links outside managed storage.
 
 For runtime dump generation and deployment commands, see

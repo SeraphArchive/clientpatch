@@ -340,6 +340,12 @@ public sealed class InteropService : IInteropService {
     /// written LAST — a partial or mixed tree never carries the "current" marker. Throws (before
     /// the marker is written) if a stale file cannot be removed, e.g. while the game holds it open.
     /// </summary>
+    /// <remarks>
+    /// The marker also carries <c>assemblyListSha256</c>, computed from the staged files that are
+    /// installed rather than from whatever happens to be live, and written last with the rest of
+    /// the transaction. Currency itself stays build-id-only: <see cref="CheckCurrency"/> never
+    /// recomputes the list digest, so existing caches are not blessed by this change.
+    /// </remarks>
     void Install(string gameDir, string stagedInteropOut, string buildId, IReadOnlyDictionary<string, string?>? extraFiles = null) {
         foreach (var required in new[] { "Assembly-CSharp.dll", "UnityEngine.CoreModule.dll" })
             if (!File.Exists(Path.Combine(stagedInteropOut, required)) || new FileInfo(Path.Combine(stagedInteropOut, required)).Length == 0)
@@ -350,10 +356,13 @@ public sealed class InteropService : IInteropService {
         var relative = Path.GetRelativePath(gameDir, dst);
         var files = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         if (extraFiles is not null) foreach (var pair in extraFiles) files.Add(pair.Key, pair.Value);
+        var stagedDlls = new List<(string Name, string Path)>();
         foreach (var src in Directory.GetFiles(stagedInteropOut, "*")) {
             var ext = Path.GetExtension(src);
             if (ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) || ext.Equals(".db", StringComparison.OrdinalIgnoreCase))
                 files[Path.Combine(relative, Path.GetFileName(src))] = src;
+            if (ext.Equals(".dll", StringComparison.OrdinalIgnoreCase))
+                stagedDlls.Add((Path.GetFileName(src), src));
         }
         if (Directory.Exists(dst)) foreach (var existing in Directory.GetFiles(dst, "*")) {
             var ext = Path.GetExtension(existing);
@@ -361,8 +370,9 @@ public sealed class InteropService : IInteropService {
             if ((ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) || ext.Equals(".db", StringComparison.OrdinalIgnoreCase)) && !files.ContainsKey(rel))
                 files[rel] = null;
         }
+        var assemblyListSha256 = InteropAssemblyList.Digest(stagedDlls);
         var marker = Path.Combine(stagedInteropOut, MarkerName);
-        File.WriteAllText(marker, JsonSerializer.Serialize(new { build_id = buildId }));
+        File.WriteAllText(marker, InteropAssemblyList.Marker(buildId, assemblyListSha256));
         var gate = Path.Combine(relative, MarkerName);
         files[gate] = marker;
         FileTransaction.Commit(gameDir, files, new BackupService(), gate);

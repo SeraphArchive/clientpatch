@@ -124,7 +124,19 @@ try {
     $stage = Join-Path $data ('.deploy-bepinex-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     $files = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # Extension comparisons are case-insensitive to match the destination comparer and
+    # the manager's Directory.GetFiles enumeration: a stale 'Foo.DLL' must be removed,
+    # not silently left in place next to the new set.
+    function Test-InteropFile([string]$Name) {
+        $extension = [IO.Path]::GetExtension($Name)
+        return $extension.Equals('.dll', [StringComparison]::OrdinalIgnoreCase) -or $extension.Equals('.db', [StringComparison]::OrdinalIgnoreCase)
+    }
     function Stage-File([string]$Relative, [string]$Source) {
+        # Payload enumeration yields '\' from Path.GetRelativePath while the stale and
+        # generated interop entries use '/'. The comparer treats the two spellings as
+        # distinct, so a staged payload DLL and a removal could alias one destination.
+        # Normalize to the repo's '/' convention before the containment check and map.
+        $Relative = $Relative.Replace('\', '/')
         Destination $Relative | Out-Null
         Assert-PlainPath $Source
         $copy = Join-Path $stage ([Guid]::NewGuid().ToString('N'))
@@ -147,12 +159,12 @@ try {
     $interopDestination = Join-Path $GameDir 'BepInEx/interop'
     if (Test-Path -LiteralPath $interopDestination) {
         Assert-PlainTree $interopDestination
-        foreach ($file in Get-ChildItem -LiteralPath $interopDestination -File) {
-            if ($file.Extension -in @('.dll', '.db')) { $files['BepInEx/interop/' + $file.Name] = $null }
+        foreach ($file in Get-ChildItem -LiteralPath $interopDestination -File -Force) {
+            if (Test-InteropFile $file.Name) { $files['BepInEx/interop/' + $file.Name] = $null }
         }
     }
-    foreach ($file in Get-ChildItem -LiteralPath $interopSource -File) {
-        if ($file.Extension -in @('.dll', '.db')) { Stage-File ('BepInEx/interop/' + $file.Name) $file.FullName }
+    foreach ($file in Get-ChildItem -LiteralPath $interopSource -File -Force) {
+        if (Test-InteropFile $file.Name) { Stage-File ('BepInEx/interop/' + $file.Name) $file.FullName }
     }
     $configRelative = 'BepInEx/config/BepInEx.cfg'
     $configPath = Destination $configRelative
@@ -172,8 +184,49 @@ try {
     [IO.File]::WriteAllText($configStage, ($lines -join "`n") + "`n")
     $files[$configRelative] = $configStage
     if (Test-Path -LiteralPath $SmokePlugin -PathType Leaf) { Stage-File ('BepInEx/plugins/' + [IO.Path]::GetFileName($SmokePlugin)) $SmokePlugin }
+
+    # Digest exactly the destinations this transaction promotes into top-level
+    # BepInEx/interop: null entries are removals, nested files and non-DLLs are not
+    # assemblies, and a staged name that overwrites a removal alias keeps the key's
+    # casing. Byte input is each STAGED copy, not whatever is currently installed.
+    # Computed only for a standalone install from a validated generation; existing
+    # markers and caches are never backfilled with this field.
+    function Get-InteropAssemblyListSha256 {
+        $stagedByName = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $names = [Collections.Generic.List[string]]::new()
+        foreach ($relative in $files.Keys) {
+            $staged = $files[$relative]
+            if (-not $staged) { continue }
+            $segments = @($relative -split '[\\/]')
+            if ($segments.Count -ne 3) { continue }
+            if ($segments[0] -ne 'BepInEx' -or $segments[1] -ne 'interop') { continue }
+            $name = $segments[2]
+            # Case-insensitive: the destination comparer and the manager's own
+            # Directory.GetFiles-based enumeration both treat '.DLL' as an assembly.
+            if (-not [IO.Path]::GetExtension($name).Equals('.dll', [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($stagedByName.ContainsKey($name)) { throw "Ambiguous assembly destinations: $name" }
+            $stagedByName[$name] = $staged
+            $names.Add($name)
+        }
+        $names.Sort([StringComparer]::OrdinalIgnoreCase)
+        # SHA256.HashData/Convert.ToHexString need .NET 5+, but #Requires only pins
+        # PowerShell 7.0 (which can run on .NET Core 3.1). Use the portable APIs.
+        function ConvertTo-LowerHex([byte[]]$Bytes) { return [BitConverter]::ToString($Bytes).Replace('-', '').ToLowerInvariant() }
+        $transcript = [Text.StringBuilder]::new()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            foreach ($name in $names) {
+                $digest = $sha.ComputeHash([IO.File]::ReadAllBytes($stagedByName[$name]))
+                [void]$transcript.Append($name).Append("`n").Append((ConvertTo-LowerHex $digest)).Append("`n")
+            }
+            $bytes = [Text.UTF8Encoding]::new($false).GetBytes($transcript.ToString())
+            return ConvertTo-LowerHex ($sha.ComputeHash($bytes))
+        } finally { $sha.Dispose() }
+    }
+    $assemblyListSha256 = Get-InteropAssemblyListSha256
     $markerStage = Join-Path $stage 'marker'
-    @{ build_id = $latest.build_id } | ConvertTo-Json | Set-Content -LiteralPath $markerStage
+    $marker = [ordered]@{ build_id = $latest.build_id; assemblyListSha256 = $assemblyListSha256 }
+    $marker | ConvertTo-Json | Set-Content -LiteralPath $markerStage
     $files[$gateRelative] = $markerStage
 
     # Snapshot every destination before publishing a native-compatible recovery journal.
